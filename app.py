@@ -300,7 +300,7 @@ def funnel_palette(n):
 # ───────────────────────────────────────────────────────────────
 # CONFIG & CONNECTION
 # ───────────────────────────────────────────────────────────────
-@st.cache_resource(show_spinner=False)
+@st.cache_resource(show_spinner=False, ttl=900)
 def connect_redcap():
     """Establish REDCap API connection. Returns None if not configured."""
     api_url = os.getenv("REDCAP_API_URL", "")
@@ -347,18 +347,52 @@ def connect_redcap():
         st.error(f"Failed to connect to REDCap: {e}")
         return None
 
+def _invalid_fields_from_error(err):
+    """Pull field names out of a REDCap 'values in the parameter "fields" are
+    not valid' error message. Returns an empty list for any other error."""
+    msg = str(err)
+    if "not valid" not in msg or "fields" not in msg:
+        return []
+    tail = msg.split("not valid:", 1)[-1]
+    return re.findall(r"'([A-Za-z0-9_]+)'", tail)
+
+
 @st.cache_data(ttl=1800, show_spinner="Pulling data from REDCap...")
+def _export_all_records(_proj):
+    """Export all records. Raises on failure so a failed pull is never cached.
+
+    PyCap sends its own cached list of field names (read when the Project
+    object was created) whenever export_records() is called without `fields`.
+    If fields have since been deleted in REDCap, that list is stale and REDCap
+    rejects the request. In that case, drop the rejected fields and retry,
+    and refresh PyCap's field list for later calls.
+    """
+    try:
+        records = _proj.export_records()
+    except Exception as e:
+        bad = set(_invalid_fields_from_error(e))
+        if not bad:
+            raise
+        stale_names = list(getattr(_proj, "field_names", []) or [])
+        good = [f for f in stale_names if f not in bad]
+        if not good:
+            raise
+        records = _proj.export_records(fields=good)
+        try:
+            _proj.field_names = good
+        except Exception:
+            pass
+    if isinstance(records, pd.DataFrame):
+        return records
+    return pd.DataFrame(records)
+
+
 def load_data(_proj):
     """Export all records from REDCap. Returns empty DataFrame on failure."""
     if _proj is None:
         return pd.DataFrame()
-
     try:
-        # PyCap 3.x returns a list of dicts; older versions may return a DataFrame
-        records = _proj.export_records()
-        if isinstance(records, pd.DataFrame):
-            return records
-        return pd.DataFrame(records)
+        return _export_all_records(_proj)
     except Exception as e:
         st.error(f"Data export failed: {e}")
         return pd.DataFrame()
@@ -1907,6 +1941,7 @@ def main():
         st.markdown("**Data refresh:** Every 30 min")
         if st.button("Refresh Data Now"):
             st.cache_data.clear()
+            st.cache_resource.clear()
             st.rerun()
 
         st.markdown("---")
